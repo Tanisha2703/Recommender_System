@@ -1,51 +1,71 @@
+"""
+Model training script with comprehensive evaluation and logging.
+Follows ML engineering best practices.
+"""
 import pandas as pd
-import numpy as np
-from sklearn.decomposition import TruncatedSVD
-import joblib
-from database.connection import engine
-import os
+import sys
+from pathlib import Path
+
+# Add parent directory to path
+sys.path.append(str(Path(__file__).parent.parent))
+
+from database.connection import engine, check_db_connection
+from models.recommender import SVDRecommender
+from config import get_settings
+from utils.logger import setup_logging, get_logger
+
+settings = get_settings()
+setup_logging(level=settings.log_level, format_type=settings.log_format)
+logger = get_logger("train")
+
 
 def train_model():
-    print("Loading data from database...")
-    query = "SELECT user_id, movie_id, rating FROM ratings"
-    df = pd.read_sql(query, engine)
-    
-    print(f"Loaded {len(df)} ratings.")
-    
-    # Create User-Item Matrix
-    # Use pivot_table (can be memory intensive for huge datasets, but fine for 100k)
-    print("Creating User-Item Matrix...")
-    user_movie_matrix = df.pivot(index='user_id', columns='movie_id', values='rating').fillna(0)
-    
-    # Transpose for Item-based filtering concept (optional, but SVD usually on Users x Items)
-    X = user_movie_matrix.values
-    
-    # Train SVD
-    # n_components: latent factors
-    n_components = 20
-    print(f"Training SVD model with {n_components} components...")
-    svd = TruncatedSVD(n_components=n_components, random_state=42)
-    matrix_reduced = svd.fit_transform(X) # User latent factors
-    
-    # We need to save:
-    # 1. The SVD model (components_) to reconstruct or find similarities
-    # 2. The user_movie_matrix columns (to map back to movie_ids)
-    # 3. The user_movie_matrix index (to map back to user_ids)
-    
-    model_data = {
-        'svd_model': svd,
-        'user_id_index': user_movie_matrix.index,
-        'movie_id_columns': user_movie_matrix.columns,
-        'matrix_reduced': matrix_reduced
-    }
-    
-    targe_path = 'models/svd_model.pkl'
-    joblib.dump(model_data, targe_path)
-    print(f"Model saved to {targe_path}")
-    
-    # Calculate Explained Variance as a proxy for 'accuracy' (reconstruction quality)
-    print(f"Explained Variance Ratio: {svd.explained_variance_ratio_.sum():.4f}")
+    """Train the SVD recommender model."""
+    try:
+        # Check database connection
+        logger.info("Checking database connection...")
+        if not check_db_connection():
+            logger.error("Database connection failed")
+            return
+        
+        # Load data from database
+        logger.info("Loading ratings from database...")
+        query = "SELECT user_id, movie_id, rating FROM ratings"
+        df = pd.read_sql(query, engine)
+        
+        logger.info(f"Loaded {len(df)} ratings")
+        logger.info(f"Users: {df['user_id'].nunique()}, Movies: {df['movie_id'].nunique()}")
+        logger.info(f"Rating range: {df['rating'].min():.1f} - {df['rating'].max():.1f}")
+        logger.info(f"Average rating: {df['rating'].mean():.2f}")
+        
+        # Initialize and train recommender
+        recommender = SVDRecommender(n_components=settings.n_components)
+        metrics = recommender.train(df, test_size=0.2, random_state=42)
+        
+        # Log metrics
+        logger.info("=" * 50)
+        logger.info("Training Results:")
+        logger.info(f"  RMSE: {metrics['rmse']:.4f}")
+        logger.info(f"  MAE: {metrics['mae']:.4f}")
+        logger.info(f"  Explained Variance: {recommender.metadata['explained_variance_ratio']:.4f}")
+        logger.info(f"  Test Predictions: {metrics['n_test_predictions']}")
+        logger.info("=" * 50)
+        
+        # Save model
+        recommender.save(settings.model_path)
+        logger.info(f"Model saved to {settings.model_path}")
+        
+        # Log model metadata
+        logger.info("Model Metadata:")
+        for key, value in recommender.metadata.items():
+            logger.info(f"  {key}: {value}")
+        
+        return recommender
+        
+    except Exception as e:
+        logger.error(f"Training failed: {str(e)}", exc_info=True)
+        raise
+
 
 if __name__ == "__main__":
-    os.makedirs('models', exist_ok=True)
     train_model()
